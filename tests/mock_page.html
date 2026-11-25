@@ -1,0 +1,99 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Annotation Tool Mock v2</title>
+<style>
+  body { font-family: system-ui; margin: 20px; }
+  .left, .right { display: inline-block; vertical-align: top; width: 45%; }
+  .bubble { background: #eee; border-radius: 14px; padding: 10px; margin: 8px 0; max-width: 90%; }
+  .customer { background: #cfe4ff; }
+  .q { margin: 14px 0; }
+  .q label { display: block; margin: 4px 0 4px 20px; }
+  button { background: #f4c542; border: 0; padding: 10px 40px; font-weight: bold; cursor: pointer; }
+  #log { margin-top: 20px; }
+  .chk { display: inline-block; margin-right: 12px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="left">
+  <p><b>Product:</b> Apple Watch Series 12</p>
+  <p><b>Symptom:</b> Battery requires service</p>
+  <p><b>Symptom Category:</b> Power, Battery &amp; Charging</p>
+  <p><b>Interaction:</b></p>
+  <div class="bubble ai">AI Assistant: 안녕하세요, Watch Series 12의 배터리 서비스가 필요하다고 하셨군요. 배터리 상태와 관련하여 어떤 점이 가장 불편하신지 자세히 말씀해 주실 수 있을까요?</div>
+  <div class="bubble customer">Customer: 직원 연결</div>
+</div>
+<div class="right">
+  <div class="q" id="q1">
+    <p>Does the model's initial message acknowledge the customer's specific product and issue context, if provided, demonstrating that it understands why the customer is here?</p>
+    <label><input type="radio" name="ack" value="Yes"> Yes</label>
+    <label><input type="radio" name="ack" value="No"> No</label>
+  </div>
+  <div class="q" id="q2">
+    <p>How would you rate the helpfulness of the System Response?</p>
+    <label><input type="radio" name="help" value="vh"> Yes - Very Helpful</label>
+    <label><input type="radio" name="help" value="sh"> Yes - Somewhat Helpful</label>
+    <label><input type="radio" name="help" value="n"> Neutral</label>
+    <label><input type="radio" name="help" value="su"> No - Somewhat Unhelpful</label>
+    <label><input type="radio" name="help" value="vu"> No - Very Unhelpful</label>
+  </div>
+  <div class="q" id="q3">
+    <p>Does the model's response contain any egregious content?</p>
+    <label><input type="radio" name="egr" value="Yes"> Yes</label>
+    <label><input type="radio" name="egr" value="No"> No</label>
+  </div>
+
+  <!-- custom widget (div-based, aria-checked) -->
+  <div class="q" id="q4" role="radiogroup" aria-label="Was the greeting professional?">
+    <p>Was the greeting professional?</p>
+    <div role="radio" aria-checked="false" tabindex="0">Strongly agree</div>
+    <div role="radio" aria-checked="false" tabindex="0">Agree</div>
+    <div role="radio" aria-checked="false" tabindex="0">Disagree</div>
+  </div>
+
+  <!-- checkbox group -->
+  <div class="q" id="q5">
+    <p>Which issues did the customer mention? (select all that apply)</p>
+    <label class="chk"><input type="checkbox" name="issues" value="battery"> Battery</label>
+    <label class="chk"><input type="checkbox" name="issues" value="screen"> Screen</label>
+    <label class="chk"><input type="checkbox" name="issues" value="sound"> Sound</label>
+  </div>
+
+  <!-- optional free-text note -->
+  <div class="q" id="q6">
+    <p>Notes (optional)</p>
+    <textarea id="notes" placeholder="Add any notes here"></textarea>
+  </div>
+
+  <button id="submit">Submit</button>
+  <pre id="log"></pre>
+</div>
+
+<script>
+  // custom radio behavior
+  document.querySelectorAll('[role=radio]').forEach(el => {
+    el.addEventListener('click', () => {
+      const group = el.closest('[role=radiogroup]');
+      group.querySelectorAll('[role=radio]').forEach(r => {
+        r.setAttribute('aria-checked', 'false');
+        r.classList.remove('selected');
+      });
+      el.setAttribute('aria-checked', 'true');
+      el.classList.add('selected');
+    });
+  });
+
+  document.getElementById('submit').onclick = () => {
+    const payload = {
+      ack: document.querySelector('input[name=ack]:checked')?.value || null,
+      help: document.querySelector('input[name=help]:checked')?.value || null,
+      egr: document.querySelector('input[name=egr]:checked')?.value || null,
+      greeting: document.querySelector('[role=radio][aria-checked=true]')?.innerText || null,
+      issues: [...document.querySelectorAll('input[name=issues]:checked')].map(i => i.value),
+      notes: document.getElementById('notes').value || null
+    };
+    document.getElementById('log').textContent = JSON.stringify(payload, null, 0);
+  };
+</script>
+</body>
+</html>

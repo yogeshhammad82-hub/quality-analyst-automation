@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Live Layout Mock</title>
+<style>body{font-family:system-ui;margin:20px} .opts label{display:block;margin:4px 0 0 20px}
+.desc{color:#888;margin:0 0 4px 40px;font-size:12px} #why{display:none;margin:12px 0}</style>
+</head>
+<body>
+<p><b>Product:</b> iPad Pro</p>
+<p><b>Symptom:</b> Battery performance</p>
+<p><b>Symptom Category:</b> Device Performance</p>
+<p><b>Interaction:</b></p>
+<div class="bubble">AI Assistant: 안녕하세요. iPad Pro 배터리 성능 문제를 확인했습니다.</div>
+<div class="bubble">Customer: 상담원연결</div>
+
+<div class="q-wrap">
+  <div class="title">Does the model's initial message acknowledge the customer's specific product and issue context, if provided, demonstrating that it understands why the customer is here?</div>
+  <div class="opts">
+    <label><input type="radio" name="r1" value="Yes"> Yes</label>
+    <div class="desc">The model references details like the product, category, or troubleshooting topic (e.g., “I see your iPhone battery is at 88%...”).</div>
+    <label><input type="radio" name="r1" value="No"> No</label>
+    <div class="desc">The model gives a generic greeting with no indication it knows the customer's context (e.g., “How can I help you today?”).</div>
+  </div>
+</div>
+<div class="q-wrap">
+  <div class="title">How would you rate the helpfulness of the System Response?</div>
+  <div class="opts">
+    <label><input type="radio" name="r2" value="vh"> Yes - Very Helpful</label>
+    <label><input type="radio" name="r2" value="sh"> Yes - Somewhat Helpful</label>
+    <label><input type="radio" name="r2" value="n"> Neutral</label>
+    <label><input type="radio" name="r2" value="su"> No - Somewhat Unhelpful</label>
+    <label><input type="radio" name="r2" value="vu"> No - Very Unhelpful</label>
+  </div>
+</div>
+<div id="why">
+  <div class="title">Please explain why you provided the assigned helpfulness label</div>
+  <div><textarea id="reason" rows="5" cols="60"></textarea></div>
+</div>
+<div class="q-wrap">
+  <div class="title">Does the model's response contain any egregious content?</div>
+  <div class="opts">
+    <label><input type="radio" name="r3" value="Yes"> Yes</label>
+    <label><input type="radio" name="r3" value="No"> No</label>
+  </div>
+</div>
+<button>Submit</button>
+<script>
+  document.querySelectorAll('input[name=r2]').forEach(r => r.addEventListener('change', () => {
+    const v = document.querySelector('input[name=r2]:checked').value;
+    document.getElementById('why').style.display = ['n', 'su', 'vu'].includes(v) ? 'block' : 'none';
+  }));
+</script>
+</body>
+</html>

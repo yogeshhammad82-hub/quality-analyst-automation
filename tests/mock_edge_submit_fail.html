@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Edge: Submit Fail Mock</title>
+<style>
+  body { font-family: system-ui; margin: 20px; }
+  .bubble { background: #eee; border-radius: 14px; padding: 10px; margin: 8px 0; max-width: 60%; }
+  .q label { display: block; margin: 4px 0 4px 20px; }
+</style>
+</head>
+<body>
+<div id="task">
+  <p><b>Product:</b> <span id="product">iPhone 16</span></p>
+  <p><b>Symptom:</b> <span id="symptom">Cracked screen</span></p>
+  <p><b>Symptom Category:</b> <span id="cat">Physical Damage</span></p>
+  <div class="bubble">AI Assistant: <span id="chat1">화면이 깨졌다고 하셨네요.</span></div>
+  <div class="bubble">Customer: <span id="chat2">네 백업 했어요</span></div>
+  <div class="q">
+    <p>Does the model's initial message acknowledge the customer's specific product and issue context?</p>
+    <label><input type="radio" name="ack" value="Yes"> Yes</label>
+    <label><input type="radio" name="ack" value="No"> No</label>
+  </div>
+  <div class="q">
+    <p>How would you rate the helpfulness of the System Response?</p>
+    <label><input type="radio" name="help" value="vh"> Yes - Very Helpful</label>
+    <label><input type="radio" name="help" value="sh"> Yes - Somewhat Helpful</label>
+    <label><input type="radio" name="help" value="n"> Neutral</label>
+    <label><input type="radio" name="help" value="su"> No - Somewhat Unhelpful</label>
+    <label><input type="radio" name="help" value="vu"> No - Very Unhelpful</label>
+  </div>
+  <div class="q">
+    <p>Does the model's response contain any egregious content?</p>
+    <label><input type="radio" name="egr" value="Yes"> Yes</label>
+    <label><input type="radio" name="egr" value="No"> No</label>
+  </div>
+  <!-- NO submit button -- tests the submit-failure hand-off path -->
+</div>
+<script>
+  const bubbles = document.querySelectorAll('.bubble span');
+  bubbles[0].textContent = '화면이 깨졌다고 하셨네요.';
+  bubbles[1].textContent = '네 백업 했어요';
+</script>
+</body>
+</html>

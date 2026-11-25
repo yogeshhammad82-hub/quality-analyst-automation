@@ -1,0 +1,9 @@
+logs/
+browser_profile/
+.claude-logs/
+.pytest_cache/
+**/__pycache__/
+*.pyc
+*.pyo
+tests/tmp_profile/
+.env

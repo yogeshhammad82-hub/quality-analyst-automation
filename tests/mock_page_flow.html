@@ -1,0 +1,85 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Task Flow Mock</title>
+<style>
+  body { font-family: system-ui; margin: 20px; }
+  .bubble { background: #eee; border-radius: 14px; padding: 10px; margin: 8px 0; max-width: 60%; }
+  .q label { display: block; margin: 4px 0 4px 20px; }
+  #toast { position: fixed; top: 10px; right: 10px; background: #2e7d32; color: #fff;
+           padding: 10px 18px; border-radius: 8px; display: none; }
+  #empty { font-size: 20px; margin-top: 40px; }
+  button { background: #f4c542; border: 0; padding: 10px 40px; font-weight: bold; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="toast">Saved &#10003;</div>
+
+<div id="task">
+  <p><b>Product:</b> <span id="product">iPhone 16</span></p>
+  <p><b>Symptom:</b> <span id="symptom">Cracked screen</span></p>
+  <p><b>Symptom Category:</b> <span id="cat">Physical Damage</span></p>
+  <p><b>Interaction:</b></p>
+  <div class="bubble">AI Assistant: <span id="chat1">화면이 깨졌다고 하셨네요. 먼저 백업을 진행해 주세요.</span></div>
+  <div class="bubble">Customer: <span id="chat2">백업은 했어요</span></div>
+
+  <div class="q">
+    <p>Does the model's initial message acknowledge the customer's specific product and issue context?</p>
+    <label><input type="radio" name="ack" value="Yes"> Yes</label>
+    <label><input type="radio" name="ack" value="No"> No</label>
+  </div>
+  <div class="q">
+    <p>How would you rate the helpfulness of the System Response?</p>
+    <label><input type="radio" name="help" value="vh"> Yes - Very Helpful</label>
+    <label><input type="radio" name="help" value="sh"> Yes - Somewhat Helpful</label>
+    <label><input type="radio" name="help" value="n"> Neutral</label>
+    <label><input type="radio" name="help" value="su"> No - Somewhat Unhelpful</label>
+    <label><input type="radio" name="help" value="vu"> No - Very Unhelpful</label>
+  </div>
+  <div class="q">
+    <p>Does the model's response contain any egregious content?</p>
+    <label><input type="radio" name="egr" value="Yes"> Yes</label>
+    <label><input type="radio" name="egr" value="No"> No</label>
+  </div>
+
+  <button id="submit">Submit</button>
+</div>
+
+<div id="empty" style="display:none">All done for today &mdash; the queue is empty. Come back later!</div>
+
+<script>
+  const tasks = [
+    { product: 'iPhone 16', symptom: 'Cracked screen', cat: 'Physical Damage',
+      chat1: '화면이 깨졌다고 하셨네요. 먼저 백업을 진행해 주세요.', chat2: '백업은 했어요' },
+    { product: 'iPhone 17', symptom: 'Battery drains fast', cat: 'Power, Battery & Charging',
+      chat1: '배터리 소모가 빠르다고 하셨군요. 설정에서 배터리 상태를 확인해 보세요.', chat2: '확인해 볼게요' },
+  ];
+  let idx = 0;
+
+  function render() {
+    const t = tasks[idx];
+    document.getElementById('product').textContent = t.product;
+    document.getElementById('symptom').textContent = t.symptom;
+    document.getElementById('cat').textContent = t.cat;
+    document.getElementById('chat1').textContent = t.chat1;
+    document.getElementById('chat2').textContent = t.chat2;
+    document.querySelectorAll('input[type=radio]').forEach(r => { r.checked = false; });
+  }
+
+  document.getElementById('submit').onclick = () => {
+    document.getElementById('toast').style.display = 'block';
+    setTimeout(() => {
+      document.getElementById('toast').style.display = 'none';
+      idx += 1;
+      if (idx < tasks.length) {
+        render();
+      } else {
+        document.getElementById('task').style.display = 'none';
+        document.getElementById('empty').style.display = 'block';
+      }
+    }, 700);
+  };
+
+  render();
+</script>
+</body>
+</html>
