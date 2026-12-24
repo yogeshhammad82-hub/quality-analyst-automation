@@ -56,6 +56,7 @@ jobs:
               "use_cdp": False,
               "headless": True,
               "browser_profile_dir": "profile",
+              "executable_path": None,
               "session_file": "session.json",
               "max_tasks": 100000,
               "queue_empty_wait_minutes": 600,
