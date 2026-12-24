@@ -8,6 +8,6 @@ echo  but does NOT press Submit). Good for checking accuracy.
 echo  Watch the new tab that opens in Brave.
 echo ============================================================
 echo.
-python -m starshot.automate --max-tasks 5
+python -m starshot.automate --dry-run --max-tasks 5
 echo.
 pause

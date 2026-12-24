@@ -27,9 +27,10 @@ from starshot import automate as A  # noqa: E402
 cfg = json.load(open(HERE / "config.mock.json"))
 cfg.update({"site_url": (HERE / "mock_page_close.html").as_uri(), "use_cdp": False,
             "headless": True, "log_dir": "./logs/close_test",
-            "screenshots_dir": "./logs/close_test/shots", "min_task_seconds": 5,
-            "max_task_seconds": 7, "reading_cps": [40, 60], "click_pause": [0.2, 0.4],
-            "pre_submit_pause": [0.2, 0.4]})
+            "screenshots_dir": "./logs/close_test/shots", "min_task_seconds": 0,
+            "max_task_seconds": 0, "reading_cps": [200, 400], "click_pause": [0.01, 0.03],
+            "pre_submit_pause": [0.01, 0.03], "login_wait_seconds": 10,
+            "turbo_fill": True})
 
 t0 = time.time()
 with sync_playwright() as pw:

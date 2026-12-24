@@ -4,7 +4,7 @@ sys.path.insert(0, '.')
 from starshot.evaluate import evaluate_task
 
 cfg = json.load(open('config.json'))
-MODEL = cfg.get('model', 'opencode-go/muse-spark-1.3-contributor')
+MODEL = cfg.get('model', 'opencode/deepseek-v4.1-flash-free')
 
 t = {
     'product': 'Apple Watch Series 12',

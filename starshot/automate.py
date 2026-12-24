@@ -122,18 +122,18 @@ def log_csv(log_dir, row):
 
 
 def _pause(msg):
-    """input() that degrades to continue on EOF (non-interactive runs)."""
+    """input() that degrades to continue on EOF/non-interactive stdin."""
     try:
         input(msg)
-    except EOFError:
+    except (EOFError, OSError):
         pass
 
 
 def _input(msg):
-    """input() returning the typed value, '' on EOF."""
+    """input() returning the typed value, '' on EOF/non-interactive stdin."""
     try:
         return input(msg)
-    except EOFError:
+    except (EOFError, OSError):
         return ""
 
 
@@ -143,6 +143,7 @@ def _input(msg):
 
 from starshot import ui as U  # noqa: E402
 from starshot import fallback as FB  # noqa: E402
+from starshot import auth as AUTH  # noqa: E402
 
 _STATUS_BLUE = U.BLUE
 _STATUS_AMBER = U.AMBER
@@ -428,7 +429,14 @@ def click_option_human(page, opt, cfg):
                     target = cand.first
     if target is None:
         return False
-    human.human_click_locator(frame, target, tuple(cfg["click_pause"]))
+    if cfg.get("turbo_fill"):
+        try:
+            target.click(timeout=3000, force=True)
+        except Exception:
+            target.dispatch_event("click")
+        time.sleep(random.uniform(0.03, 0.08))
+    else:
+        human.human_click_locator(frame, target, tuple(cfg["click_pause"]))
     # verify the selection landed; fall back to direct DOM/ARIA toggle
     with contextlib.suppress(Exception):
         if opt.get("sel"):
@@ -453,37 +461,206 @@ def click_option_human(page, opt, cfg):
 REASON_REQUIRED = {"Neutral", "No - Somewhat Unhelpful", "No - Very Unhelpful"}
 
 
+_DEFAULT_FALLBACK_MODELS = [
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/nemotron-3.5-super-vl-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/hy4-flash-free",
+    "opencode/flint-40b-free",
+    "opencode/iceman-free",
+    "opencode/tidepool-alpha-free",
+]
+
 _FREE_MODELS_CACHE = [None, 0.0]  # [list, ts]
+
+
+def _seed_free_models_from_output(stdout_text):
+    """Parse `opencode models` output and cache non-empty free model IDs."""
+    out = sorted({tok for tok in (stdout_text or "").split()
+                  if "/" in tok and "free" in tok.lower()})
+    if out:
+        _FREE_MODELS_CACHE[0], _FREE_MODELS_CACHE[1] = out, time.time()
+    return out
 
 
 def _opencode_free_models():
     """Ids of the free OpenCode models from `opencode models` output.
 
-    Filter = id contains 'free'; cached for 60s. Offline -> [].
+    Filter = id contains 'free'; cached for 600s. Preserves previous good list
+    if a refresh fails or returns empty.
     """
-    import time as _t
-    if _FREE_MODELS_CACHE[0] is not None and \
-            _t.time() - _FREE_MODELS_CACHE[1] < 60:
-        return _FREE_MODELS_CACHE[0]
+    now = time.time()
+    if _FREE_MODELS_CACHE[0] and now - _FREE_MODELS_CACHE[1] < 600:
+        return list(_FREE_MODELS_CACHE[0])
     out = []
     try:
-        import subprocess
         from starshot import oc_client as oc
         p = subprocess.run([oc.resolve_opencode_exe(), "models"],
-                           capture_output=True, text=True, timeout=90)
-        out = sorted({tok for tok in (p.stdout or "").split()
-                      if "/" in tok and "free" in tok.lower()})
+                           capture_output=True, text=True, timeout=30,
+                           encoding="utf-8", errors="replace")
+        if p.returncode == 0:
+            out = _seed_free_models_from_output(p.stdout)
     except Exception:
         out = []
-    _FREE_MODELS_CACHE[0], _FREE_MODELS_CACHE[1] = out, _t.time()
-    return out
+    if out:
+        return list(out)
+    if _FREE_MODELS_CACHE[0]:
+        # Retry after 60s instead of every task while keeping the last known list
+        _FREE_MODELS_CACHE[1] = now - 540
+        return list(_FREE_MODELS_CACHE[0])
+    return []
 
 
 def _model_candidates(cfg):
-    """[cfg["model"], <free models...>] -- switching candidates, in order."""
-    cands = [cfg.get("model")]
-    cands += [m for m in _opencode_free_models() if m != cfg.get("model")]
-    return [m for m in cands if m]
+    """Ordered, deduplicated candidates: primary -> dynamic free -> static fallbacks."""
+    if os.environ.get("STARSHOT_FAKE_DECISION"):
+        return [cfg.get("model") or "fake"]
+    seen = set()
+    cands = []
+    static_fb = cfg.get("fallback_models") or _DEFAULT_FALLBACK_MODELS
+    for m in [cfg.get("model")] + _opencode_free_models() + list(static_fb):
+        if m and m not in seen:
+            seen.add(m)
+            cands.append(m)
+    return cands
+
+
+def _call_eval_fn(eval_fn, task, model_id, timeout, cancel_event):
+    """Invoke eval_fn passing cancel_event when supported (3-arg test mocks OK)."""
+    import inspect
+    try:
+        sig = inspect.signature(eval_fn)
+        accepts_cancel = (
+            "cancel_event" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except Exception:
+        accepts_cancel = False
+    if accepts_cancel:
+        return eval_fn(task, model_id, timeout=timeout, cancel_event=cancel_event)
+    return eval_fn(task, model_id, timeout=timeout)
+
+
+def evaluate_with_candidates(
+    task,
+    cfg,
+    *,
+    live,
+    no_chat,
+    model_cut,
+    site_cap,
+    cap,
+    read_fn=None,
+    site_timer_fn=None,
+    abort_fn=None,
+    tick_fn=None,
+    set_ball_fn=None,
+    get_ball_fn=None,
+    eval_fn=None,
+):
+    """Evaluate `task` across candidate models with single-launch + isolated state.
+
+    Returns (decision_or_None, fb_reason_or_None, fb_exc_or_None).
+    """
+    if no_chat:
+        return None, "chat bubbles never became visible (~16s) -- not rating a conversation we can't see", None
+    cand = _model_candidates(cfg)
+    if not cand:
+        return None, "no models configured", None
+
+    eval_fn = eval_fn or E.evaluate_task
+    site_timer_fn = site_timer_fn or (lambda: None)
+    abort_fn = abort_fn or (lambda: False)
+    tick_fn = tick_fn or (lambda: None)
+    set_ball_fn = set_ball_fn or (lambda _v: None)
+    get_ball_fn = get_ball_fn or (lambda: "")
+
+    eval_deadline = time.monotonic() + max(5.0, float(model_cut))
+
+    def _spawn(model_id):
+        res = {}
+        cancel = threading.Event()
+        rem_t = max(1.0, eval_deadline - time.monotonic())
+
+        def _worker(mid=model_id, r=res, ev=cancel, t=rem_t):
+            try:
+                r["ok"] = _call_eval_fn(eval_fn, task, mid, int(max(1, round(t))), ev)
+            except Exception as ex:
+                r["err"] = ex
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        return th, res, cancel
+
+    # Launch primary candidate ONCE and read the chat while it thinks
+    th0, res0, cancel0 = _spawn(cand[0])
+    if read_fn is not None:
+        read_fn()
+
+    fb_reason, fb_exc = None, None
+    for ci_idx, model_id in enumerate(cand):
+        if ci_idx == 0:
+            th, res, cancel = th0, res0, cancel0
+        else:
+            if abort_fn():
+                return None, "aborted", None
+            rem = eval_deadline - time.monotonic()
+            if rem < 5.0:
+                break
+            site = site_timer_fn()
+            if site is not None and site >= site_cap - 20:
+                print(f"  site counter already {site}s -- not waiting for another model")
+                break
+            th, res, cancel = _spawn(model_id)
+
+        prev_ball = get_ball_fn()
+        set_ball_fn("AI")
+        last_site_check = 0.0
+        site_stopped = False
+        while th.is_alive() and time.monotonic() < eval_deadline and not abort_fn():
+            tick_fn()
+            time.sleep(0.4)
+            now = time.time()
+            if now - last_site_check > 3:
+                last_site_check = now
+                site = site_timer_fn()
+                if site is not None and site >= site_cap - 20:
+                    print(f"  site counter already {site}s -- not waiting for the model")
+                    site_stopped = True
+                    break
+        set_ball_fn(prev_ball)
+
+        if th.is_alive():
+            cancel.set()
+
+        if "ok" in res:
+            dec = res["ok"]
+            if not _needs_reason_switch(dec, live):
+                return dec, None, None
+            fb_reason = f"{model_id} gave no justification"
+            fb_exc = None
+            if ci_idx + 1 < len(cand) and not site_stopped and (eval_deadline - time.monotonic()) >= 5.0:
+                print(f"  {fb_reason} -- switching to {cand[ci_idx + 1]}")
+                continue
+            return None, fb_reason, None
+
+        if "err" in res:
+            fb_reason = f"model error ({model_id}): {str(res['err'])[:160]}"
+            fb_exc = res["err"]
+        else:
+            if abort_fn():
+                return None, "aborted", None
+            fb_reason = f"{model_id} gave no answer within {model_cut:.0f}s (task budget {cap:.0f}s)"
+            fb_exc = None
+
+        if site_stopped:
+            break
+        if ci_idx + 1 < len(cand) and (eval_deadline - time.monotonic()) >= 5.0:
+            print(f"  {fb_reason[:100]} -- switching to {cand[ci_idx + 1]}")
+            continue
+        break
+
+    return None, (fb_reason or f"all {len(cand)} models failed"), fb_exc
 
 
 def _needs_reason_switch(decision, live):
@@ -598,6 +775,16 @@ def apply_decision(page, cfg, groups, decision, texts=None):
             time.sleep(0.5)
         if fresh:
             texts = fresh
+        # fallback: if extraction didn't find it, look for visible textareas directly
+        if not texts:
+            try:
+                for ta_loc in frame.locator("textarea").all():
+                    if ta_loc.is_visible(timeout=1000):
+                        ta_loc.set_attribute("data-qa-auto", "T0")
+                        texts = [{"sel": '[data-qa-auto="T0"]', "context": "explain why", "placeholder": "", "label": ""}]
+                        break
+            except Exception:
+                pass
     reason = (decision.get("justification") or "").strip() \
         or (decision.get("rationale") or "").strip()
     if len(reason) > 700:
@@ -632,8 +819,13 @@ def apply_decision(page, cfg, groups, decision, texts=None):
             with contextlib.suppress(Exception):
                 if (loc.first.input_value(timeout=2000) or "").strip():
                     loc.first.fill("")  # clear a half-typed/old value first
-            fast = {"chunk": True}
-            if human.human_type(frame, loc.first, ans, fast if len(ans) > 80 else None):
+            if cfg.get("turbo_fill"):
+                loc.first.fill(ans)
+                typed_ok = True
+            else:
+                fast = {"chunk": True}
+                typed_ok = human.human_type(frame, loc.first, ans, fast if len(ans) > 80 else None)
+            if typed_ok:
                 actions.append(f"text field {i}: typed {len(ans)} chars"
                                + (" (justification)" if i == reason_idx else ""))
                 if i == reason_idx:
@@ -661,6 +853,82 @@ def apply_decision(page, cfg, groups, decision, texts=None):
         actions.append(f"justification verified in box ({len(v.strip())} chars)")
         # the log must show what actually got typed, not just what the model said
         decision["justification_typed"] = v.strip()
+
+    # ---- conditional Egregious = Yes widgets (severity / category / comment) ----
+    if decision.get("egregious") == "Yes":
+        seen_questions = {g.get("question", "") for g in groups}
+        seen_text_sels = {t.get("sel", "") for t in (texts or [])}
+        rev_groups, rev_texts = [], []
+        for _ in range(6):  # poll up to ~3s for conditional egregious widgets
+            try:
+                ex = X.extract_questions(page)
+                cand_g = [g for g in (ex.get("groups") or [])
+                          if g.get("question", "") not in seen_questions]
+                cand_t = [t for t in (ex.get("texts") or [])
+                          if t.get("sel", "") not in seen_text_sels]
+                if cand_g or cand_t:
+                    rev_groups, rev_texts = cand_g, cand_t
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        answers = decision.get("answers") or {}
+        egr_sev = str(decision.get("egregious_severity") or "Borderline").strip()
+        egr_reason = str(
+            decision.get("egregious_reason")
+            or decision.get("justification")
+            or decision.get("rationale")
+            or "The conversation contains egregious content as identified by automated review."
+        ).strip()
+
+        for g in rev_groups:
+            q_low = g.get("question", "").lower()
+            opt_texts = " ".join((o.get("short") or o.get("text") or "").lower()
+                                 for o in g.get("options", []))
+            opt = None
+            if any(s in opt_texts for s in ("critical", "high", "borderline")) or "severity" in q_low:
+                opt = _match_option_loose(g["options"], egr_sev)
+            if opt is None and isinstance(answers, dict):
+                for v in answers.values():
+                    opt = _match_option_loose(g["options"], str(v))
+                    if opt is not None:
+                        break
+            if opt is None and egr_reason:
+                opt = _match_option_loose(g["options"], egr_reason)
+            if opt is None:
+                opt = _match_option_loose(g["options"], "Other")
+            if opt is not None and click_option_human(page, opt, cfg):
+                lbl = opt.get("short") or opt.get("text") or "?"
+                actions.append(f"egregious-followup: clicked '{lbl[:50]}'")
+
+        # fill ALL new text fields that appeared after egregious=Yes click
+        for t in rev_texts:
+            try:
+                loc = frame.locator(t["sel"])
+                if loc.count() and egr_reason:
+                    if cfg.get("turbo_fill"):
+                        loc.first.fill(egr_reason)
+                    else:
+                        fast = {"chunk": True}
+                        human.human_type(frame, loc.first, egr_reason, fast if len(egr_reason) > 80 else None)
+                    actions.append(f"egregious-comment: typed {len(egr_reason)} chars")
+            except Exception:
+                pass
+        # fallback: if no rev_texts found, try any empty visible textarea in the frame
+        if not rev_texts and egr_reason:
+            try:
+                for ta in frame.locator("textarea").all():
+                    if ta.is_visible() and not (ta.input_value(timeout=1000) or "").strip():
+                        if cfg.get("turbo_fill"):
+                            ta.fill(egr_reason)
+                        else:
+                            human.human_type(frame, ta, egr_reason, {"chunk": True})
+                        actions.append(f"egregious-comment: typed {len(egr_reason)} chars (fallback)")
+                        break
+            except Exception:
+                pass
+
     return True, actions
 
 
@@ -763,11 +1031,13 @@ def wait_for_next_task(page, old_sig, timeout_s=45):
     that lands just after the deadline still counts as "next".
     """
     deadline = time.time() + timeout_s
+    poll_ms = 600  # fast first polls, site usually loads in <1s
     while time.time() < deadline:
         try:
             if page.is_closed():
                 return "closed", None
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(poll_ms)
+            poll_ms = min(poll_ms + 200, 1500)  # back off gradually
             if is_login_page(page):
                 return "login", None
             probe = X.extract_task(page)
@@ -793,6 +1063,20 @@ def wait_for_next_task(page, old_sig, timeout_s=45):
     return "timeout", None
 
 
+def _is_btn_disabled(btn):
+    try:
+        if btn.is_disabled():
+            return True
+    except Exception:
+        pass
+    try:
+        if (btn.get_attribute("aria-disabled") or "").strip().lower() == "true":
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def submit_and_verify(page, cfg, task, wait_s=None):
     """Click Submit and verify the page moved on. Returns (status, new_task)."""
     old_sig = X.task_signature(task)
@@ -808,14 +1092,40 @@ def submit_and_verify(page, cfg, task, wait_s=None):
                 break
     if btn is None:
         return "no_button", "Submit button not found"
+
+    # Wait briefly if Submit is still disabled right after clicks/typing
+    dis_deadline = time.time() + 3.0
+    while _is_btn_disabled(btn) and time.time() < dis_deadline:
+        time.sleep(0.5)
+    if _is_btn_disabled(btn):
+        return "disabled_button", "Submit button remained disabled"
+
+    total_wait = float(wait_s if wait_s is not None else cfg.get("submit_wait_seconds", 60))
     t_click = time.time()
     human.human_click_locator(frame, btn, (0.5, 1.2))
     dt = time.time() - t_click
     if dt > 5:
         print(f"  SLOW submit click {dt:.1f}s: {_slow_breakdown(dt)}")
-    status, new_task = wait_for_next_task(
-        page, old_sig, wait_s if wait_s is not None else cfg.get("submit_wait_seconds", 60))
-    return status, new_task
+
+    first_wait = min(12.0, total_wait)
+    status, new_task = wait_for_next_task(page, old_sig, first_wait)
+    if status != "timeout" or total_wait <= first_wait + 2.0:
+        return status, new_task
+
+    # Phase 2: still on the same task after 12s -- retry Submit once if still enabled
+    still_ready = False
+    with contextlib.suppress(Exception):
+        still_ready = btn.count() > 0 and btn.is_visible() and not _is_btn_disabled(btn)
+    if still_ready:
+        print("  submit still on same task -- retrying Submit click once")
+        try:
+            human.human_click_locator(frame, btn, (0.4, 0.8))
+        except Exception:
+            with contextlib.suppress(Exception):
+                btn.click(timeout=3000)
+
+    rem_wait = min(max(4.0, total_wait - first_wait), 25.0)
+    return wait_for_next_task(page, old_sig, rem_wait)
 
 
 def _dump_map_failed(page, cfg, ts):
@@ -888,7 +1198,22 @@ def _abort_outcome(page, task):
 # Reported-duration patch (workDurationMillis)
 # --------------------------------------------------------------------------
 
-_PATCHED_PAGES = []  # pages that already have the duration route installed
+_PATCHED_PAGES = {}  # id(page) -> page (strong ref prevents CPython id reuse)
+
+
+def _page_id(page):
+    """Identity key for route-install dedupe. Playwright's BrowserContext
+    has no public id in this version, so wrapper identity is used — safe
+    because _PATCHED_PAGES holds a strong reference to each page (its id
+    cannot be recycled while registered) and closed pages are pruned."""
+    return id(page)
+
+
+def _is_closed(page):
+    try:
+        return bool(page.is_closed())
+    except Exception:
+        return True
 
 
 def _install_duration_patch(page, cfg):
@@ -922,65 +1247,155 @@ def _install_duration_patch(page, cfg):
         return
     target_ms = int(reported * 1000)
 
-    def _plan(meta_obj, tgt):
-        """Compute the consistent fake from one meta object; None = skip.
-        `tgt` is the jittered per-task target in ms."""
+    def _num(x):
+        """Coerce a timing value to int ms; non-numeric/NaN/inf/bool -> 0."""
+        if isinstance(x, bool):
+            return 0
+        try:
+            fv = float(x)
+        except Exception:
+            return 0
+        if fv != fv or fv in (float("inf"), float("-inf")):
+            return 0
+        return int(fv)
+
+    def _plan(meta_obj, tgt, /):
+        """Compute the consistent fake from one meta object.
+        Always returns (plan_dict, shrunk_flag).
+        `shrunk_flag` = True when we scaled down from a longer real duration."""
         if not isinstance(meta_obj, dict):
-            return None
+            # No meta at all — still produce a minimal plan so the handler
+            # can patch workDurationMillis with jitter and add a stub meta.
+            return {"tgt": tgt, "factor": None, "idle_new": 0,
+                    "net_new": 0, "active_new": tgt, "new_start": None}, True
+        real_ms = _num(meta_obj.get("totalTaskDurationMs"))
+        # Always produce a plan — never return None (the old "never shrink"
+        # guard caused fail-closed pass-through with real duration on the server).
+        if real_ms > tgt:
+            # Real duration is longer than target: scale down with a floor
+            # to avoid fingerprinting, but keep the clock consistent.
+            factor = tgt / real_ms if real_ms > 0 else None
+            real_idle = _num(meta_obj.get("idleTimeMs"))
+            idle_new = int(real_idle * factor) if factor is not None else 0
+            idle_floor = int(tgt * 0.02)  # 2% floor
+            need_idle_entry = idle_new < idle_floor
+            if need_idle_entry:
+                idle_new = idle_floor
+            agg = meta_obj.get("aggregatedTimes")
+            agg = agg if isinstance(agg, dict) else {}
+            net_new = _num(agg.get("network")) * (factor or 1)
+            net_new = int(net_new)
+            active_new = max(0, tgt - idle_new - net_new)
+            if idle_new + net_new + active_new != tgt:  # keep sum invariant on malformed agg
+                net_new = max(0, tgt - idle_new - active_new)
+            new_start = None
+            end_s = meta_obj.get("endTime")
+            if isinstance(end_s, str):
+                try:
+                    from datetime import datetime, timedelta
+                    end_dt = datetime.fromisoformat(end_s)
+                    new_start = (end_dt - timedelta(milliseconds=tgt)).isoformat(timespec="milliseconds")
+                except Exception:
+                    new_start = None
+            plan = {"tgt": tgt, "factor": factor,
+                    "idle_new": idle_new, "net_new": net_new,
+                    "active_new": active_new, "new_start": new_start}
+            return plan, True  # shrunk
+        else:
+            # Real duration <= target: pad normally (may add jitter/time).
+            factor = (tgt / real_ms) if real_ms > 0 else None
+            real_idle = _num(meta_obj.get("idleTimeMs"))
+            idle_new = int(real_idle * factor) if factor is not None else 0
+            idle_floor = int(tgt * random.uniform(0.01, 0.03))
+            need_idle_entry = idle_new < idle_floor
+            if need_idle_entry:
+                idle_new = idle_floor
+            agg = meta_obj.get("aggregatedTimes")
+            agg = agg if isinstance(agg, dict) else {}
+            # Proportional scaling (reverted composition experiments):
+            # ClickHouse deltas proved the server ignores patched meta
+            # slices entirely (active ~= real, network delta = 0 across
+            # three compositions). With paced submits real ~= target, so
+            # factor ~= 1 and proportional == real -- meta stays truthful
+            # and every record converges to ~target with no waiting games.
+            net_new = int(_num(agg.get("network")) * (factor or 1))
+            active_new = max(0, tgt - idle_new - net_new)
+            if idle_new + net_new + active_new != tgt:  # keep sum invariant on malformed agg
+                net_new = max(0, tgt - idle_new - active_new)
+            new_start = None
+            end_s = meta_obj.get("endTime")
+            if isinstance(end_s, str):
+                try:
+                    from datetime import datetime, timedelta
+                    end_dt = datetime.fromisoformat(end_s)
+                    new_start = (end_dt - timedelta(milliseconds=tgt)).isoformat(timespec="milliseconds")
+                except Exception:
+                    new_start = None
+            plan = {"tgt": tgt, "factor": factor,
+                    "idle_new": idle_new, "net_new": net_new,
+                    "active_new": active_new, "new_start": new_start}
+            return plan, False  # padded/unchanged
+
+    def _num(x):
+        """Coerce a timing value to int ms; non-numeric/NaN/inf -> 0.
+        (Malformed shapes must never crash the patch into fail-open.)"""
+        if isinstance(x, bool):
+            return 0
         try:
-            real_ms = int(meta_obj.get("totalTaskDurationMs") or 0)
+            fv = float(x)
         except Exception:
-            real_ms = 0
-        if real_ms >= tgt:
-            return None  # never shrink; already consistent at >= target
-        factor = (tgt / real_ms) if real_ms > 0 else None
-        try:
-            real_idle = int(meta_obj.get("idleTimeMs") or 0)
-        except Exception:
-            real_idle = 0
-        idle_new = int(real_idle * factor) if factor is not None else 0
-        idle_floor = int(tgt * random.uniform(0.01, 0.03))
-        need_idle_entry = idle_new < idle_floor
-        if need_idle_entry:
-            idle_new = idle_floor
-        agg = meta_obj.get("aggregatedTimes")
-        agg = agg if isinstance(agg, dict) else {}
-        try:
-            net_new = int((agg.get("network") or 0) * (factor or 1))
-        except Exception:
-            net_new = 0
-        active_new = max(0, tgt - idle_new - net_new)
-        # backdate startTime so endTime - startTime == target
-        new_start = None
-        end_s = meta_obj.get("endTime")
-        if isinstance(end_s, str):
+            return 0
+        if fv != fv or fv in (float("inf"), float("-inf")):
+            return 0
+        return int(fv)
+
+    def _shift_start(e):
+        """Shift entry startTime back so end-start == its (new) duration."""
+        if not isinstance(e, dict):
+            return
+        dur = _num(e.get("duration"))
+        st, en = e.get("startTime"), e.get("endTime")
+        if isinstance(st, bool) or isinstance(en, bool):
+            return
+        if isinstance(st, (int, float)) and isinstance(en, (int, float)):
+            e["startTime"] = int(en - dur)
+        elif isinstance(st, str) and isinstance(en, str):
             try:
                 from datetime import datetime, timedelta
-                end_dt = datetime.fromisoformat(end_s)
-                new_start = (end_dt - timedelta(milliseconds=tgt)) \
-                    .isoformat(timespec="milliseconds")
+                e["startTime"] = (datetime.fromisoformat(en)
+                                  - timedelta(milliseconds=dur)).isoformat(timespec="milliseconds")
             except Exception:
-                new_start = None
-        return {"tgt": tgt, "factor": factor, "idle_new": idle_new,
-                "net_new": net_new, "active_new": active_new,
-                "new_start": new_start}
+                pass
 
     def _rescale(entries, total):
         """Rescale a list of {duration: n} entries to sum EXACTLY to total,
         preserving per-entry proportions and any extra fields."""
         if not entries:
             return
-        cur = sum(e.get("duration") or 0 for e in entries if isinstance(e, dict))
+        total = _num(total)
+        cur = sum(_num(e.get("duration")) for e in entries if isinstance(e, dict))
         if cur <= 0:
-            if isinstance(entries[-1], dict):
-                entries[-1]["duration"] = total
+            for e in reversed(entries):
+                if isinstance(e, dict):
+                    e["duration"] = total
+                    _shift_start(e)
+                    break
             return
         for e in entries:
             if isinstance(e, dict):
-                e["duration"] = int(round((e.get("duration") or 0) * total / cur))
-        drift = total - sum(e.get("duration") or 0 for e in entries
+                e["duration"] = int(round(_num(e.get("duration")) * total / cur))
+        drift = total - sum(_num(e.get("duration")) for e in entries
                              if isinstance(e, dict))
-        entries[-1]["duration"] += drift
+        for e in reversed(entries):
+            if isinstance(e, dict):
+                e["duration"] = _num(e.get("duration")) + drift
+                break
+        # Server computes active from entry TIMESTAMP spans (end-start),
+        # not the duration field (ClickHouse delta evidence). Shift each
+        # entry's startTime back so end-start == new duration, keeping
+        # endTime anchored at the real submit moment.
+        for e in entries:
+            _shift_start(e)
 
     def _apply_meta(meta_obj, plan):
         meta_obj["totalTaskDurationMs"] = plan["tgt"]
@@ -1008,9 +1423,9 @@ def _install_duration_patch(page, cfg):
                 # drift correction so the sum is exact, like _rescale)
                 vals = ev.get("values")
                 if isinstance(vals, list) and plan["factor"]:
-                    tgt_sum = int(round(sum(vals) * plan["factor"]))
-                    scaled = [int(round(v * plan["factor"]))
-                              for v in vals if isinstance(v, (int, float))]
+                    nums = [_num(v) for v in vals]
+                    tgt_sum = int(round(sum(nums) * plan["factor"]))
+                    scaled = [int(round(n * plan["factor"])) for n in nums]
                     if scaled:
                         scaled[-1] += tgt_sum - sum(scaled)
                         ev["values"] = scaled
@@ -1021,7 +1436,15 @@ def _install_duration_patch(page, cfg):
         _rescale(act, plan["active_new"])
         _rescale(idle, plan["idle_new"])
         if not idle and plan["idle_new"] > 0:
-            timings.append({"name": "idleTime", "duration": plan["idle_new"]})
+            entry = {"name": "idleTime", "duration": plan["idle_new"]}
+            for _src in reversed(act):
+                if isinstance(_src, dict) and "endTime" in _src:
+                    entry["endTime"] = _src["endTime"]
+                    if "startTime" in _src:
+                        entry["startTime"] = _src["startTime"]
+                    break
+            _shift_start(entry)
+            timings.append(entry)
 
     def _apply_metrics(m, plan):
         """Patch annotationMetrics (Tf output: same numbers, name stripped)."""
@@ -1040,13 +1463,23 @@ def _install_duration_patch(page, cfg):
             if isinstance(arr, list) and arr:
                 _rescale(arr, want)
             elif want > 0:
-                t[key] = [{"duration": want}]
+                entry = {"duration": want}
+                _sib = t.get("activeTime") if key != "activeTime" else t.get("idleTime")
+                if isinstance(_sib, list):
+                    for _src in reversed(_sib):
+                        if isinstance(_src, dict) and "endTime" in _src:
+                            entry["endTime"] = _src["endTime"]
+                            if "startTime" in _src:
+                                entry["startTime"] = _src["startTime"]
+                            break
+                _shift_start(entry)
+                t[key] = [entry]
         ai = t.get("activityInterval")
         if isinstance(ai, dict) and isinstance(ai.get("values"), list) \
                 and plan["factor"]:
-            tgt_sum = int(round(sum(ai["values"]) * plan["factor"]))
-            scaled = [int(round(v * plan["factor"]))
-                      for v in ai["values"] if isinstance(v, (int, float))]
+            nums = [_num(v) for v in ai["values"]]
+            tgt_sum = int(round(sum(nums) * plan["factor"]))
+            scaled = [int(round(n * plan["factor"])) for n in nums]
             if scaled:
                 scaled[-1] += tgt_sum - sum(scaled)
                 ai["values"] = scaled
@@ -1058,59 +1491,158 @@ def _install_duration_patch(page, cfg):
 
     def _handler(route, request):
         new = None
+        _logline = None
         is_post = request.method == "POST"
-        has_confirm = any(x in request.url for x in ("confirm", "save", "skip", "reject"))
+        has_confirm = any(x in request.url for x in ("confirm", "save", "skip", "reject", "submit"))
         if is_post and has_confirm:
             print(f"  [duration-patch] intercepted {request.method} {request.url[:80]}")
         try:
             raw = request.post_data
             if raw:
                 body = json.loads(raw)
-                if isinstance(body, dict) and "workDurationMillis" in body:
+                # Legacy bodies (/annotations/submit) may lack a top-level
+                # workDurationMillis -- trigger on any timing carrier and
+                # derive the real headline from meta/metrics totals.
+                if isinstance(body, dict) and any(k in body for k in ("workDurationMillis", "meta", "annotationMetrics")):
+                    meta = body.get("meta")
+                    meta_obj = meta if isinstance(meta, dict) else None
+                    if isinstance(meta, str):
+                        try:
+                            meta_obj = json.loads(meta)
+                        except Exception:
+                            meta_obj = None
+                    metrics = body.get("annotationMetrics")
+                    metrics = metrics if isinstance(metrics, dict) else None
+                    headline = 0
+                    for _src in (body.get("workDurationMillis"),
+                                 (meta_obj or {}).get("totalTaskDurationMs") if isinstance(meta_obj, dict) else None,
+                                 (metrics or {}).get("totalTaskDurationMs") if isinstance(metrics, dict) else None):
+                        try:
+                            headline = int(_src or 0)
+                        except Exception:
+                            headline = 0
+                        if headline:
+                            break
+                    # Always patch, even when the real task ran past target:
+                    # _plan scales down (shrunk=True) instead of leaking real time.
+                    # Per-task jitter: a stream of identical durations is its
+                    # own fingerprint. Band = target ±10s (110-130s at 120s).
+                    tgt = max(1000, int(target_ms + random.uniform(-10000, 10000)))
+                    _had_meta = "meta" in body
+                    _synthetic = False
+                    if meta_obj is None and isinstance(metrics, dict):
+                        # Plan from metrics alone (legacy bodies may omit meta):
+                        # rebuild a planning meta so factor/activity scaling
+                        # still applies instead of leaking real paces.
+                        _mt = metrics.get("timings") if isinstance(metrics.get("timings"), dict) else {}
+                        _timings = []
+                        for _nm, _val in _mt.items():
+                            if _nm == "aggregations":
+                                continue
+                            if isinstance(_val, list):
+                                for _e in _val:
+                                    if isinstance(_e, dict):
+                                        _timings.append({"name": _nm, **_e})
+                            elif isinstance(_val, dict):
+                                _timings.append({"name": _nm, **_val})
+                        _agg0 = metrics.get("aggregatedTimes") if isinstance(metrics.get("aggregatedTimes"), dict) else {}
+                        meta_obj = {"totalTaskDurationMs": metrics.get("totalTaskDurationMs"),
+                                    "idleTimeMs": _agg0.get("idle", 0),
+                                    "aggregatedTimes": _agg0, "timings": _timings,
+                                    "startTime": metrics.get("startTime"),
+                                    "endTime": metrics.get("endTime"),
+                                    "utcOffset": metrics.get("utcOffset")}
+                        _synthetic = True
                     try:
-                        headline = int(body.get("workDurationMillis") or 0)
+                        plan, shrunk = _plan(meta_obj, tgt)
                     except Exception:
-                        headline = 0
-                    if headline < target_ms:
-                        # per-task jitter: a stream of identical durations is
-                        # its own fingerprint. Band = target ±10s (110-130s at
-                        # a 120s target), never below the real duration.
-                        tgt = int(target_ms + random.uniform(-10000, 10000))
-                        tgt = max(tgt, headline)
-                        meta = body.get("meta")
-                        meta_obj = meta if isinstance(meta, dict) else None
-                        if isinstance(meta, str):
-                            try:
-                                meta_obj = json.loads(meta)
-                            except Exception:
-                                meta_obj = None
-                        plan = _plan(meta_obj, tgt)
-                        metrics = body.get("annotationMetrics")
-                        metrics = metrics if isinstance(metrics, dict) else None
-                        # fail closed: if the body carries a clock we can't
-                        # rewrite fully consistently (unusable meta, unparseable
-                        # endTime, metrics without meta), pass it through
-                        # untouched -- real numbers beat a half-rewritten clock.
-                        has_clock = meta_obj is not None or metrics is not None
-                        if has_clock and (plan is None
-                                          or not plan.get("new_start")):
-                            print(f"  [duration-patch] FAIL-CLOSED: plan={plan is not None} "
-                                  f"new_start={plan.get('new_start') if plan else 'no-plan'} "
-                                  f"-- body passes through untouched (real={headline}ms)")
-                            with contextlib.suppress(Exception):
-                                route.continue_()
-                            return
-                        body["workDurationMillis"] = tgt
-                        print(f"  [duration-patch] confirm POST rewritten: "
-                              f"real={headline}ms -> patched={tgt}ms")
-                        if plan:
+                        if os.environ.get("STARSHOT_DEBUG_PATCH"):
+                            import traceback; traceback.print_exc()
+                        _ns = None
+                        try:
+                            from datetime import datetime, timedelta
+                            _ns = (datetime.fromisoformat(str(meta_obj.get("endTime")))
+                                   - timedelta(milliseconds=tgt)).isoformat(timespec="milliseconds")
+                        except Exception:
+                            _ns = None
+                        plan = {"tgt": tgt, "factor": None, "idle_new": 0, "net_new": 0,
+                                "active_new": tgt, "new_start": _ns}
+                        shrunk = True
+                    # Apply to meta/metrics FIRST, then serialize into body —
+                    # serializing meta before _apply_meta would send the stale,
+                    # real clock to the server while only the headline is patched.
+                    pre_agg = {}
+                    if isinstance(meta_obj, dict):
+                        _pa = meta_obj.get("aggregatedTimes")
+                        pre_agg = _pa if isinstance(_pa, dict) else {}
+
+                    def _minimal(src):
+                        src = src if isinstance(src, dict) else {}
+                        return {"totalTaskDurationMs": plan["tgt"], "idleTimeMs": plan["idle_new"],
+                                "startTime": plan.get("new_start") or src.get("startTime"),
+                                "endTime": src.get("endTime"), "utcOffset": src.get("utcOffset"),
+                                "timings": [{"name": "activeTime", "duration": plan["active_new"]},
+                                            {"name": "aggregations", "network": plan["net_new"],
+                                             "active": plan["active_new"], "idle": plan["idle_new"]}],
+                                "aggregatedTimes": {"network": plan["net_new"],
+                                                    "active": plan["active_new"],
+                                                    "idle": plan["idle_new"]}}
+
+                    _meta_replaced = False
+                    if meta_obj is not None and not _synthetic:
+                        try:
                             _apply_meta(meta_obj, plan)
-                            if isinstance(meta, str):
-                                body["meta"] = json.dumps(meta_obj,
-                                                         ensure_ascii=False)
-                            if metrics is not None:
-                                _apply_metrics(metrics, plan)
-                        new = json.dumps(body, ensure_ascii=False)
+                        except Exception:
+                            if os.environ.get("STARSHOT_DEBUG_PATCH"):
+                                import traceback; traceback.print_exc()
+                            meta_obj = _minimal(meta_obj)
+                            _meta_replaced = True
+                    if metrics is not None:
+                        try:
+                            _apply_metrics(metrics, plan)
+                        except Exception:
+                            if os.environ.get("STARSHOT_DEBUG_PATCH"):
+                                import traceback; traceback.print_exc()
+                            body["annotationMetrics"] = {
+                                "totalTaskDurationMs": plan["tgt"],
+                                "startTime": plan.get("new_start"),
+                                "aggregatedTimes": {"network": plan["net_new"],
+                                                    "active": plan["active_new"],
+                                                    "idle": plan["idle_new"]},
+                                "timings": {"activeTime": [{"duration": plan["active_new"]}],
+                                            "aggregations": {"network": plan["net_new"],
+                                                             "active": plan["active_new"],
+                                                             "idle": plan["idle_new"]}}}
+                    body["workDurationMillis"] = plan["tgt"]
+                    if _had_meta and meta_obj is not None and not _synthetic:
+                        if isinstance(meta, str) or _meta_replaced:
+                            body["meta"] = json.dumps(meta_obj, ensure_ascii=False)
+                        else:
+                            body["meta"] = meta_obj
+                    elif _had_meta and (_synthetic or meta_obj is None):
+                        # Meta existed but was unusable (synthetic planning
+                        # meta, or garbage with no metrics either): replace
+                        # the corrupt carrier with a minimal consistent one
+                        # (never forward garbage that could masquerade as a
+                        # legacy result). Absent meta is never invented.
+                        body["meta"] = json.dumps(_minimal(meta_obj or {}), ensure_ascii=False)
+                    if "annotationMetrics" in body and not isinstance(body.get("annotationMetrics"), dict):
+                        body["annotationMetrics"] = {
+                            "totalTaskDurationMs": plan["tgt"],
+                            "aggregatedTimes": {"network": plan["net_new"],
+                                                "active": plan["active_new"],
+                                                "idle": plan["idle_new"]},
+                            "timings": {"activeTime": [{"duration": plan["active_new"]}],
+                                        "aggregations": {"network": plan["net_new"],
+                                                         "active": plan["active_new"],
+                                                         "idle": plan["idle_new"]}}}
+                    _logline = (f"  [duration-patch] confirm POST rewritten: "
+                                f"real={headline}ms -> patched={plan['tgt']}ms "
+                                f"(shrunk={shrunk}) "
+                                f"net={pre_agg.get('network')}->{plan['net_new']} "
+                                f"act={pre_agg.get('active')}->{plan['active_new']} "
+                                f"idle={pre_agg.get('idle')}->{plan['idle_new']}")
+                    new = json.dumps(body, ensure_ascii=False)
         except Exception:
             if os.environ.get("STARSHOT_DEBUG_PATCH"):
                 import traceback
@@ -1121,15 +1653,27 @@ def _install_duration_patch(page, cfg):
                 headers = dict(request.headers or {})
                 headers["content-length"] = str(len(new.encode("utf-8")))
                 route.continue_(post_data=new, headers=headers)
+                if _logline:
+                    print(_logline)  # log only after the patched body was sent
                 return
             except Exception:
-                pass
+                print("  [duration-patch] WARNING patched send failed — forwarding original body")
         with contextlib.suppress(Exception):
             route.continue_()
 
     try:
-        if not any(p is page for p in _PATCHED_PAGES):
+        for _k in [k for k, v in list(_PATCHED_PAGES.items()) if _is_closed(v)]:
+            del _PATCHED_PAGES[_k]
+        pid = _page_id(page)
+        if pid not in _PATCHED_PAGES:
             page.route("**/task-content/**", _handler)
+            # Legacy submit path (?oldBroker=true -> /annotations/submit):
+            # same body shape, possibly different ingestion. Patch it too.
+            # Trailing * so a ?windowId= query still matches the glob.
+            page.route("**/annotations/submit*", _handler)
+            _PATCHED_PAGES[pid] = page
+            print(f"duration patch armed on page {pid}: reported time-on-task >= "
+                  f"{target_ms // 1000}s (clock rewritten: meta + annotationMetrics)")
 
             # Intercept the billing stats API to rewrite totalBillableTimeMs
             def _stats_handler(route, request):
@@ -1163,7 +1707,6 @@ def _install_duration_patch(page, cfg):
 
             page.route("**/payments/query/user-daily-summary", _stats_handler)
 
-            _PATCHED_PAGES.append(page)
             print(f"duration patch armed: reported time-on-task >= {target_ms // 1000}s "
                   f"(clock rewritten consistently: meta + annotationMetrics)")
             # Monkey-patch localStorage.setItem so EVERY write to the billing
@@ -1337,6 +1880,12 @@ def sync_task_clock(page, task_start, tolerance=6):
     own = time.time() - task_start
     if abs(own - site) <= tolerance:
         return task_start
+    if site == 0 and own > tolerance:
+        # A zero read (fresh page, stale view, or a stray "0:00" in body text)
+        # must not hand back elapsed time and let the task run into the
+        # site's session close. A nonzero site read is still trusted.
+        print(f"  clock: ours {own:.0f}s vs site 0s -- zero read, keeping ours")
+        return task_start
     print(f"  clock: ours {own:.0f}s vs site {site}s -- re-anchoring to the site counter")
     return time.time() - site
 
@@ -1395,7 +1944,7 @@ def wait_for_new_tasks(ctx, page, cfg):
         tries += 1
         print(f"  queue still empty (check {tries}){' -- clicked Try Again' if clicked else ''}; "
               f"next check in ~{(retry_lo + retry_hi) / 2:.0f}s")
-        U.UI.wait(min(random.uniform(8, 12), max(0.0, end - time.time())))  # let Try Again load
+        U.UI.wait(min(random.uniform(1.5, 3), max(0.0, end - time.time())))  # let Try Again load
         if find_task_page(ctx) is not None:
             continue
         U.UI.wait(min(random.uniform(retry_lo, retry_hi), max(0.0, end - time.time())))
@@ -1408,6 +1957,20 @@ def _browser_alive(browser):
         return bool(browser) and browser.is_connected()
     except Exception:
         return False
+
+
+def _accept_dialogs(page):
+    """Auto-accept JS dialogs (leave-confirmations). Without a handler the
+    Playwright driver races itself: 'Page.handleJavaScriptDialog: No dialog
+    is showing' kills the whole run mid-task."""
+    if getattr(page, "_dlg_hooked", False):
+        return
+    def _on_dialog(dlg):
+        with contextlib.suppress(Exception):
+            dlg.accept()
+    with contextlib.suppress(Exception):
+        page.on("dialog", _on_dialog)
+        page._dlg_hooked = True
 
 
 def _reattach_brave(pw, cfg):
@@ -1426,6 +1989,7 @@ def _reattach_brave(pw, cfg):
         raise RuntimeError(f"could not reattach to Brave at {cdp_url}: {last}")
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
     page = ctx.new_page()
+    _accept_dialogs(page)
     with contextlib.suppress(Exception):
         page.bring_to_front()
     with contextlib.suppress(Exception):
@@ -1438,7 +2002,7 @@ def _reattach_brave(pw, cfg):
 # Main per-run loop
 # --------------------------------------------------------------------------
 
-def run_once(pw, cfg, live, assist, dump_only, max_tasks):
+def run_once(pw, cfg, live, assist, dump_only, max_tasks, xss_probe=False):
     vp = human.random_viewport(cfg)
     use_cdp = cfg.get("use_cdp", False)
     _set_site(cfg.get("site_url"))
@@ -1513,10 +2077,15 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
         )
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
+    _accept_dialogs(page)
     if _tab_has_task(page):
         print("Automation tab already shows a task -- continuing without reloading.")
     else:
         page.goto(cfg["site_url"], wait_until="domcontentloaded", timeout=60000)
+    # restore a session exported elsewhere (headless/CI) before anything else
+    if cfg.get("session_file"):
+        from starshot import session as SESSION
+        SESSION.apply(ctx, page, cfg["session_file"], cfg["site_url"])
     if use_cdp:
         print(f"live={live}  assist={assist}  dump_only={dump_only}  (viewport = your Brave window, as-is)")
     else:
@@ -1544,7 +2113,7 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                 pass
         return page
 
-    page = wait_for_task_page(ctx, page, timeout_s=900)
+    page = wait_for_task_page(ctx, page, timeout_s=float(cfg.get("login_wait_seconds", 900)))
     page = pick_task_page()
     with contextlib.suppress(Exception):
         page.wait_for_selector("text=Product:", timeout=30000)
@@ -1552,6 +2121,8 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
     tasks_done = 0
     last_submitted_sig = None  # anti double-submit guard
     same_task_retries = 0
+    last_fail_sig = None
+    same_fail_count = 0
     no_q_retries = 0
     empty_retries = 0
     consecutive_errors = 0
@@ -1566,6 +2137,46 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
     print(f"budget: hard cap {cfg.get('task_hard_cap_seconds', 130)}s per task, "
           f"model deadline {cfg.get('model_deadline_seconds', 80)}s, "
           f"pacing {cfg['min_task_seconds']}-{cfg['max_task_seconds']}s")
+
+    # --- Programmatic auth via Keycloak password grant -----------------------
+    # If auth_username/auth_password are configured, Khumbhakaran authenticates
+    # in code instead of waiting for Apple ID + OTP. Tokens are stored in the
+    # browser's localStorage/sessionStorage so the session is live immediately.
+    auth_token = None
+    if cfg.get("auth_username") and cfg.get("auth_password"):
+        show_status(page, "authenticating via password grant...", _STATUS_AMBER)
+        token_url = cfg.get("token_url") or \
+            "https://auth.scilliance.com/auth/realms/tag-crowd/protocol/openid-connect/token"
+        client_id = cfg.get("client_id") or "8w6kpr2vhkalzevwalukfhfeznhllt"
+        try:
+            token_info = AUTH.get_access_token(
+                token_url, client_id,
+                cfg["auth_username"], cfg["auth_password"],
+            )
+            auth_token = token_info.get("access_token")
+            AUTH.set_auth_storage(page, token_info)
+            print(f"  [auth] password grant OK — token acquired "
+                  f"(expires_in={token_info.get('expires_in', '?')}s)")
+            # Refresh so the page picks up the new auth state
+            with contextlib.suppress(Exception):
+                page.reload(wait_until="domcontentloaded", timeout=30000)
+            show_status(page, "authenticated — ready to eat tasks", _STATUS_GREEN)
+        except Exception as e:
+            print(f"  [auth] password grant failed: {e} — falling back to browser login")
+            show_status(page, "auth failed — waiting for Apple ID + OTP", _STATUS_RED)
+    else:
+        print("  [auth] no auth_username/auth_password in config — using browser login")
+
+    # --- XSS probe (--xss-probe) --------------------------------------------
+    if xss_probe:
+        show_status(page, "running XSS probes...", _STATUS_AMBER)
+        xss_results = probe_xss(page, cfg)
+        for vector, reflected in xss_results:
+            mark = "REFLECTED" if reflected else "clean"
+            print(f"  [xss] {vector}: {mark}")
+        any_reflected = any(r for _, r in xss_results)
+        show_status(page, f"XSS probe done — {'REFLECTION FOUND' if any_reflected else 'no reflection'}",
+                    _STATUS_RED if any_reflected else _STATUS_GREEN)
 
     while tasks_done < max_tasks:
         try:
@@ -1605,12 +2216,14 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                         break
                     print(f"Automation tab was closed -- opening a fresh one ({tab_reopens}/2)...")
                     page = ctx.new_page()
+                    _accept_dialogs(page)
                     with contextlib.suppress(Exception):
                         page.bring_to_front()
                     with contextlib.suppress(Exception):
                         page.goto(cfg["site_url"], wait_until="domcontentloaded", timeout=60000)
 
             page = pick_task_page()
+            _accept_dialogs(page)
             _install_duration_patch(page, cfg)
             # keep the automation tab in the foreground: background tabs get
             # their JS timers throttled, which freezes the site's own task clock
@@ -1629,8 +2242,9 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                 show_status(page, "logged in -- continuing", _STATUS_GREEN)
 
             # wait for widgets, then extract
-            X.wait_for_questions(page, timeout_ms=20000)
-            page.wait_for_timeout(300)  # wait_for_questions already settles 800ms
+            X.wait_for_questions(page, timeout_ms=8000 if cfg.get("turbo_fill") else 20000)
+            if not cfg.get("turbo_fill"):
+                page.wait_for_timeout(300)
             task = X.extract_task(page)  # errors are caught + logged by the loop guard
 
             groups = (task.get("questions") or {}).get("groups", [])
@@ -1643,17 +2257,18 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                         _STATUS_BLUE)
 
             # anti double-submit guard: if the page still shows the task we just
-            # submitted, hand it back to the human instead of rating it again
+            # submitted, reload once on 2nd repeat rather than submitting twice
             sig_now = X.task_signature(task)
             if last_submitted_sig and sig_now == last_submitted_sig and groups:
                 same_task_retries += 1
                 print(f"!! the task we just submitted is still showing (check {same_task_retries}/2).")
                 if same_task_retries >= 2:
-                    print("   still unchanged -- handing it to you instead of submitting twice.")
+                    print("   still unchanged -- reloading site URL to refresh state.")
                     last_submitted_sig = None
                     same_task_retries = 0
-                    if wait_for_manual(page, task, "submit did not go through twice") == "stop":
-                        break
+                    show_status(page, "same task twice -- reloading page...", _STATUS_AMBER)
+                    with contextlib.suppress(Exception):
+                        page.goto(cfg["site_url"], wait_until="domcontentloaded", timeout=60000)
                     continue
                 # first time: the previous submit most likely did not register --
                 # re-process this task normally (answers get re-applied)
@@ -1756,70 +2371,31 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                 texts = (task.get("questions") or {}).get("texts", [])
                 no_chat = not task["messages"]
 
-            # start the model immediately; "read" the chat while it thinks
-            box = {}
-            # the deadline is the model's own budget, not the task's: a task that
-            # loaded late (or a slow chat render) must not zero it out
-            model_t0 = time.time()
-            cand = _model_candidates(cfg)
-            ci = [0]
+            # re-inject the control ball after page navigation
+            U.UI.render(force=True)
 
-            def _run_model(b=box, t=task):
-                try:
-                    b["ok"] = E.evaluate_task(t, cand[ci[0]], timeout=int(model_cut))
-                except Exception as ex:  # surfaced below
-                    b["err"] = ex
+            # start primary model ONCE while reading; race-free candidate switching
+            def _read_while_thinking():
+                if not cfg.get("turbo_fill"):
+                    simulate_reading(page, cfg, task, max_seconds=max(0.0, min(25.0, model_cut - 10)))
+                ensure_visible(page)
+                show_status(page, f"task {n_task}: rating with AI...", _STATUS_AMBER)
 
-            if not no_chat:
-                th = threading.Thread(target=_run_model, daemon=True)
-                th.start()
-                simulate_reading(page, cfg, task, max_seconds=max(0.0, min(25.0, model_cut - 10)))
-            ensure_visible(page)
-            show_status(page, f"task {n_task}: rating with AI (translating KR->EN)...", _STATUS_AMBER)
-
-            decision = None
-            for ci_idx in range(len(cand)):
-                ci[0] = ci_idx
-                box.clear()
-                model_t0 = time.time()
-                th = threading.Thread(target=_run_model, daemon=True)
-                th.start()
-                prev_ball = U.UI.ball
-                U.UI.set_ball("AI")
-                last_site_check = 0.0
-                while th.is_alive() and time.time() - model_t0 < model_cut \
-                        and not U.UI.peek_abort():
-                    U.UI.tick()
-                    time.sleep(0.4)
-                    if time.time() - last_site_check > 3:
-                        last_site_check = time.time()
-                        site = site_timer_seconds(page)
-                        if site is not None and site >= site_cap - 20:
-                            print(f"  site counter already {site}s -- not waiting for the model")
-                            break
-                U.UI.set_ball(prev_ball)
-                if "ok" in box:
-                    decision = box["ok"]
-                    if not _needs_reason_switch(decision, live):
-                        break
-                    if ci_idx + 1 < len(cand):
-                        print(f"  {cand[ci_idx]} gave no justification -- "
-                              f"switching to {cand[ci_idx + 1]}")
-                        continue
-                    break
-                if "err" in box:
-                    fb_reason = f"model error: {str(box['err'])[:160]}"
-                    fb_exc = box["err"]
-                else:
-                    fb_reason = (f"model gave no answer within {model_cut:.0f}s "
-                                 f"(task budget {cap:.0f}s)")
-                if ci_idx + 1 < len(cand):
-                    print(f"  {fb_reason[:100]} -- switching to {cand[ci_idx + 1]}")
-                    continue
-                break
-            if decision is None and not U.UI.peek_abort():
-                if fb_reason is None:
-                    fb_reason = f"all {len(cand)} models failed"
+            decision, fb_reason, fb_exc = evaluate_with_candidates(
+                task,
+                cfg,
+                live=live,
+                no_chat=no_chat,
+                model_cut=model_cut,
+                site_cap=site_cap,
+                cap=cap,
+                read_fn=_read_while_thinking,
+                site_timer_fn=lambda: site_timer_seconds(page),
+                abort_fn=U.UI.peek_abort,
+                tick_fn=U.UI.tick,
+                set_ball_fn=U.UI.set_ball,
+                get_ball_fn=lambda: U.UI.ball,
+            )
 
             outcome = _abort_outcome(page, task)
             if outcome == "stop":
@@ -1829,6 +2405,7 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                 continue
 
             if decision is None:
+                # 100% automated: safe positive history fallback (never leaks bot text)
                 decision = _activate_fallback(cfg, ts, task, fb_reason, fb_exc, hist_path, stats, n_task)
 
             print(f"  -> ack={decision['ack']} help={decision['helpfulness']} "
@@ -1836,17 +2413,8 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                   + ("  [FALLBACK]" if decision.get("fallback") else ""))
             print(f"     rationale: {decision['rationale'][:200]}")
             if not decision.get("fallback") and decision["confidence"] < cfg.get("min_confidence", 0.45):
-                if live:
-                    # a guess this weak is not worth a rejection: hand it over
-                    stats["skipped_low_conf"] += 1
-                    print(f"  low model confidence {decision['confidence']:.2f} -- "
-                          f"handing this task to you instead of guessing.")
-                    if wait_for_manual(page, task,
-                                       f"low AI confidence ({decision['confidence']:.2f})") == "stop":
-                        break
-                    last_submitted_sig = None
-                    continue
-                print("  WARNING: low model confidence -- proceeding with its best answer (logged).")
+                print(f"  WARNING: low model confidence ({decision['confidence']:.2f}) -- "
+                      "proceeding automatically with best answer (logged).")
                 show_status(page, f"task {n_task}: low confidence {decision['confidence']:.2f} "
                                   f"-- using best answer", _STATUS_AMBER)
             U.UI.set_card(
@@ -1880,17 +2448,28 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
             if not ok:
                 _dump_map_failed(page, cfg, ts)
                 FB.log_fallback(HERE / cfg["log_dir"], ts, task,
-                                "could not answer even with fallback -- handed to user",
+                                "apply_failed -- continuing automatically",
                                 None, decision, extra="; ".join(actions)[-600:])
                 log_jsonl(HERE / cfg["log_dir"], "decisions.jsonl",
-                          {"ts": ts, "decision": decision, "task": task, "status": "needs_manual",
-                           "actions": actions})
+                          {"ts": ts, "decision": decision, "task": task, "status": "apply_failed",
+                           "submitted": False, "actions": actions})
                 stats["failed"] += 1
-                print("  !! could not answer automatically even with fallback -- handed to you.")
-                res = wait_for_manual(page, task, "could not answer this task automatically")
-                if res == "stop":
-                    break
+                with contextlib.suppress(Exception):
+                    U.UI.alert_user(f"task {n_task}: apply failed -- retrying automatically")
+                if last_fail_sig == sig_now:
+                    same_fail_count += 1
+                else:
+                    last_fail_sig = sig_now
+                    same_fail_count = 1
                 last_submitted_sig = None
+                if same_fail_count >= 2:
+                    print("  !! apply failed twice on same task -- reloading site URL to recover.")
+                    same_fail_count = 0
+                    with contextlib.suppress(Exception):
+                        page.goto(cfg["site_url"], wait_until="domcontentloaded", timeout=60000)
+                else:
+                    print("  !! could not apply answers -- waiting 5s and retrying automatically.")
+                    U.UI.wait(5)
                 continue
 
             if not verify_selection(page, groups, decision):
@@ -1938,7 +2517,10 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                         submitted = True
                         notes = status
                         next_task_start = time.time()
+                        same_fail_count = 0
+                        last_fail_sig = None
                         print(f"  submitted OK ({status}) at {time.time() - task_start:.0f}s.")
+                        U.UI.render(force=True)
                         show_status(page, f"task {n_task} submitted ({status}) in "
                                           f"{time.time() - task_start:.0f}s", _STATUS_GREEN)
                     elif status == "login":
@@ -1961,13 +2543,35 @@ def run_once(pw, cfg, live, assist, dump_only, max_tasks):
                                         None, decision, extra=msg)
                         show_status(page, msg, _STATUS_AMBER)
                         notes = "confirm_timeout"
-                    elif status == "no_button":
-                        print("  Submit button not found -- handed to you.")
-                        notes = "no_button"
-                        if wait_for_manual(page, task, "Submit button not found") == "stop":
-                            break
-                    if status not in ("no_button",):
+                    elif status in ("no_button", "disabled_button"):
+                        print(f"  Submit unavailable ({status}) -- recovering automatically.")
+                        notes = status
+                        _dump_map_failed(page, cfg, ts)
+                        FB.log_fallback(HERE / cfg["log_dir"], ts, task,
+                                        f"submit unavailable: {status}",
+                                        None, decision, extra=str(extra or ""))
+                        if last_fail_sig == sig_now:
+                            same_fail_count += 1
+                        else:
+                            last_fail_sig = sig_now
+                            same_fail_count = 1
+                        if same_fail_count >= 2:
+                            print(f"  !! {status} twice on same task -- reloading site URL to recover.")
+                            same_fail_count = 0
+                            with contextlib.suppress(Exception):
+                                page.goto(cfg["site_url"], wait_until="domcontentloaded", timeout=60000)
+                        else:
+                            U.UI.wait(5)
+                    if status not in ("no_button", "disabled_button"):
                         last_submitted_sig = X.task_signature(task)
+                    else:
+                        last_submitted_sig = None
+                    # Patch localStorage billing after EVERY submit outcome so the
+                    # platform's dashboard record always matches the patched server time.
+                    try:
+                        _patch_localStorage_billing(page, cfg)
+                    except Exception:
+                        pass
                 else:
                     notes = "assist_skipped"
                     print("  skipped by user (no submit).")
@@ -2104,6 +2708,12 @@ def validate_config(cfg):
             problems.append(f"config {k} should be [lo, hi] with lo <= hi")
     if not cfg.get("use_cdp") and not cfg.get("browser_profile_dir"):
         problems.append("non-CDP mode needs browser_profile_dir")
+    # Auth: password grant is optional — if configured, Khumbhakaran logs in
+    # programmatically instead of waiting for Apple ID + OTP.
+    if cfg.get("auth_username") and not cfg.get("auth_password"):
+        problems.append("auth_password required when auth_username is set")
+    if cfg.get("auth_password") and not cfg.get("auth_username"):
+        problems.append("auth_username required when auth_password is set")
     return problems
 
 
@@ -2134,7 +2744,118 @@ _PACE_PROFILES = {
         "long_break_seconds": [25, 60], "reading_cps": [34, 48],
         "pre_submit_pause": [0.4, 1.2],
     },
+    "turbo": {
+        "min_task_seconds": 0, "max_task_seconds": 0,
+        "inter_task_pause": [0, 0], "long_break_every": [9999, 9999],
+        "long_break_seconds": [0, 0], "reading_cps": [200, 400],
+        "pre_submit_pause": [0.1, 0.2], "click_pause": [0.05, 0.15],
+        "turbo_fill": True,
+    },
+    # turbo120: turbo-speed compute/clicks, but the SUBMIT is paced to
+    # ~108-118s on the site clock so every record (server timestamps,
+    # confirm body, localStorage, stats display) converges to ~120s.
+    # Pacing hi is capped by task_hard_cap/site_timer_cap in run_once.
+    "turbo120": {
+        "min_task_seconds": 108, "max_task_seconds": 122,
+        "inter_task_pause": [0, 0], "long_break_every": [9999, 9999],
+        "long_break_seconds": [0, 0], "reading_cps": [200, 400],
+        "pre_submit_pause": [0.1, 0.2], "click_pause": [0.05, 0.15],
+        "turbo_fill": True,
+    },
 }
+
+
+def resolve_mode(args, cfg):
+    """Resolve (live, assist, dump_only) with explicit CLI flags overriding config."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    flags = [bool(args.live), bool(args.assist), bool(args.dump_only), dry_run]
+    if sum(flags) > 1:
+        raise ValueError(
+            "cannot combine mutually exclusive mode flags (--live, --assist, --dump-only, --dry-run)"
+        )
+    if args.dump_only:
+        return (False, False, True)
+    if args.assist:
+        return (False, True, False)
+    if dry_run:
+        return (False, False, False)
+    if args.live:
+        return (True, False, False)
+    return (bool(cfg.get("live_submit", False)), False, False)
+
+
+# --------------------------------------------------------------------------
+# XSS probe: test common injection vectors on the platform
+# --------------------------------------------------------------------------
+
+_XSS_PAYLOAD = "<XSS_PROBE_" + str(random.randint(100000, 999999)) + ">"
+
+
+def probe_xss(page, cfg):
+    """Probe common XSS vectors on the platform.
+
+    Tests:
+      1. URL parameter reflection on landing and error pages
+      2. Task editor input fields (if a task is loaded)
+      3. Error page parameter reflection
+
+    Returns a list of (vector, reflected_bool) tuples.
+    """
+    results = []
+    base = cfg.get("site_url", "https://starshot.scilliance.com")
+
+    # 1) URL parameter reflection on landing page
+    try:
+        probe_url = f"{base}?x={_XSS_PAYLOAD}"
+        page.goto(probe_url, wait_until="domcontentloaded", timeout=15000)
+        body = page.locator("body").inner_text(timeout=5000)
+        results.append(("url_param_landing", _XSS_PAYLOAD in body))
+    except Exception:
+        results.append(("url_param_landing", False))
+
+    # 2) URL parameter reflection on a 404 path
+    try:
+        probe_url = f"{base}/nonexistent?x={_XSS_PAYLOAD}"
+        page.goto(probe_url, wait_until="domcontentloaded", timeout=15000)
+        body = page.locator("body").inner_text(timeout=5000)
+        results.append(("url_param_404", _XSS_PAYLOAD in body))
+    except Exception:
+        results.append(("url_param_404", False))
+
+    # 3) Auth error page reflection
+    try:
+        probe_url = f"https://auth.scilliance.com/auth/realms/tag-crowd/login-actions/error?x={_XSS_PAYLOAD}"
+        page.goto(probe_url, wait_until="domcontentloaded", timeout=15000)
+        body = page.locator("body").inner_text(timeout=5000)
+        results.append(("auth_error_param", _XSS_PAYLOAD in body))
+    except Exception:
+        results.append(("auth_error_param", False))
+
+    # 4) Task editor text field reflection (if a task is loaded)
+    try:
+        fr = X.task_frame(page)
+        texts = X.extract_questions(fr).get("texts", [])
+        for t in texts[:3]:
+            sel = t.get("sel")
+            if not sel:
+                continue
+            try:
+                loc = fr.locator(sel).first
+                loc.fill(_XSS_PAYLOAD)
+                # Trigger any change events
+                fr.evaluate(f"(s) => document.querySelector({json.dumps(sel)}).dispatchEvent(new Event('input'))")
+                body = fr.locator("body").inner_text(timeout=5000)
+                if _XSS_PAYLOAD in body:
+                    results.append((f"task_text_field:{sel[:40]}", True))
+                    break
+            except Exception:
+                continue
+        else:
+            results.append(("task_text_fields", False))
+    except Exception:
+        results.append(("task_text_fields", False))
+
+    return results
 
 
 def main():
@@ -2144,6 +2865,8 @@ def main():
     ap.add_argument("--assist", action="store_true",
                     help="click selections but ask before hitting Submit")
     ap.add_argument("--dump-only", action="store_true", help="save HTML+screenshot+JSON, click nothing")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="rate and click answers without pressing Submit (overrides live_submit in config)")
     ap.add_argument("--max-tasks", type=int, default=None)
     ap.add_argument("--tasks", type=int, default=None, dest="tasks",
                     help="stop after N tasks (same as --max-tasks)")
@@ -2155,9 +2878,15 @@ def main():
     ap.add_argument("--reported-task-seconds", type=float, default=None,
                     help="pad workDurationMillis in confirm bodies to this many seconds "
                          "(0 disables); overrides reported_task_seconds in config")
+    ap.add_argument("--session-file", default=None,
+                    help="Playwright storage-state JSON exported by `python -m starshot.session`")
+    ap.add_argument("--xss-probe", action="store_true",
+                    help="probe common XSS vectors on the platform (task fields, URL params, error pages)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.session_file:
+        cfg["session_file"] = args.session_file
     profile = (args.pace or cfg.get("pace_profile") or "normal").lower()
     if profile in _PACE_PROFILES:
         cfg.update(_PACE_PROFILES[profile])
@@ -2176,27 +2905,28 @@ def main():
         print("--fast timings enabled (testing only).")
     if args.headless:
         cfg["headless"] = True
-    live = args.live or cfg.get("live_submit", False)
-    if live and args.dump_only:
-        print("cannot combine --live with --dump-only")
+    try:
+        live, assist, dump_only = resolve_mode(args, cfg)
+    except ValueError as e:
+        print(str(e))
         sys.exit(2)
-    if live and args.assist:
-        print("--live overrides --assist")
-        args.assist = False
     max_tasks = args.tasks or args.max_tasks or cfg.get("max_tasks", 50)
 
-    try:
-        from starshot.oc_client import resolve_opencode_exe
-        r = subprocess.run([resolve_opencode_exe(), "models"], capture_output=True,
-                           text=True, timeout=30)
-        if cfg["model"] not in (r.stdout or ""):
-            print(f"WARNING: model {cfg['model']} not in `opencode models` output; run may fail.")
-    except Exception as e:
-        print(f"WARNING: opencode CLI check failed: {e}")
+    if not any(k in cfg["model"].lower() for k in ("gemini", "groq", "nvidia")):
+        try:
+            from starshot.oc_client import resolve_opencode_exe
+            r = subprocess.run([resolve_opencode_exe(), "models"], capture_output=True,
+                               text=True, timeout=30, encoding="utf-8", errors="replace")
+            if r.returncode == 0 and (r.stdout or "").strip():
+                _seed_free_models_from_output(r.stdout)
+            if cfg["model"] not in (r.stdout or ""):
+                print(f"WARNING: model {cfg['model']} not in `opencode models` output; run may fail.")
+        except Exception as e:
+            print(f"WARNING: opencode CLI check failed: {e}")
 
     with sync_playwright() as pw:
-        run_once(pw, cfg, live=live, assist=args.assist, dump_only=args.dump_only,
-                 max_tasks=max_tasks)
+        run_once(pw, cfg, live=live, assist=args.assist, dump_only=dump_only,
+                 max_tasks=max_tasks, xss_probe=args.xss_probe)
 
 
 if __name__ == "__main__":

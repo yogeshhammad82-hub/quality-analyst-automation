@@ -72,7 +72,7 @@ def test_prompt_includes_translation_and_options():
                  "options": [{"text": "Yes - Very Helpful", "short": "Yes - Very Helpful"}]},
             ], "texts": []}}
     p = E.build_prompt(task)
-    assert "TRANSLATE" in p and "안녕" in p, p[:200]
+    assert "translate internally" in p.lower() and "안녕" in p, p[:200]  # affirmative instruction, not negation
     assert "Yes - Very Helpful" in p, "options not in prompt"
     assert "How would you rate the helpfulness?" in p, "question not in prompt"
     print("prompt_ok")
@@ -109,15 +109,24 @@ def test_task_signature_stable_and_changes():
 
 
 def test_conversation_truncation():
+    # 20 normal-length turns fit under 12,000 chars and preserve ALL middle turns
     msgs = [{"role": "ai" if i % 2 == 0 else "customer", "text": f"message {i}"}
-            for i in range(40)]
+            for i in range(20)]
     blob = E._conversation_block(msgs)
-    assert "messages omitted" in blob, blob[:200]
-    assert "message 0" in blob and "message 39" in blob, "head/tail must survive"
-    assert len(blob) <= 9100, len(blob)
+    assert "messages omitted" not in blob, "20 normal turns should not drop middle turns"
+    assert "message 10" in blob and "message 19" in blob
+
+    # Oversized conversation (> 12,000 chars) preserves head + tail with omission marker
+    big_msgs = [{"role": "ai" if i % 2 == 0 else "customer", "text": f"turn_{i} " + ("x" * 700)}
+                for i in range(30)]
+    big_blob = E._conversation_block(big_msgs)
+    assert "messages omitted" in big_blob, big_blob[:200]
+    assert "turn_0" in big_blob and "turn_29" in big_blob, "head/tail must survive"
+    assert len(big_blob) <= 12100, len(big_blob)
+
     long_single = [{"role": "ai", "text": "가" * 5000}]
-    assert len(E._conversation_block(long_single)) <= 9100
-    assert E._conversation_block([]) .startswith("(no chat bubbles")
+    assert len(E._conversation_block(long_single)) <= 12100
+    assert E._conversation_block([]).startswith("(no chat bubbles")
     print("truncation_ok")
 
 
@@ -197,6 +206,10 @@ def test_sync_task_clock():
         A.site_timer_seconds = lambda page: 30
         close = time.time() - 28
         assert A.sync_task_clock(None, close) == close
+        # a backwards/zero site read must not discard elapsed time
+        A.site_timer_seconds = lambda page: 0
+        ahead = time.time() - 40
+        assert A.sync_task_clock(None, ahead) == ahead
     finally:
         A.site_timer_seconds = real
     print("sync_clock_ok")
@@ -232,6 +245,193 @@ def test_humanize_style():
     print("humanize_style_ok")
 
 
+def test_resolve_mode_precedence():
+    import types
+    from starshot import automate as A
+    ns = lambda **kw: types.SimpleNamespace(
+        live=kw.get("live", False),
+        assist=kw.get("assist", False),
+        dump_only=kw.get("dump_only", False),
+        dry_run=kw.get("dry_run", False),
+    )
+    assert A.resolve_mode(ns(dump_only=True), {"live_submit": True}) == (False, False, True)
+    assert A.resolve_mode(ns(dry_run=True), {"live_submit": True}) == (False, False, False)
+    assert A.resolve_mode(ns(assist=True), {"live_submit": True}) == (False, True, False)
+    assert A.resolve_mode(ns(live=True), {"live_submit": False}) == (True, False, False)
+    assert A.resolve_mode(ns(), {"live_submit": False}) == (False, False, False)
+    assert A.resolve_mode(ns(), {"live_submit": True}) == (True, False, False)
+    for bad in [ns(live=True, dump_only=True), ns(live=True, assist=True), ns(live=True, dry_run=True)]:
+        try:
+            A.resolve_mode(bad, {})
+            raise AssertionError(f"expected ValueError for {bad}")
+        except ValueError:
+            pass
+    import json
+    cfg = json.loads((HERE.parent / "config.json").read_text(encoding="utf-8"))
+    assert cfg["live_submit"] is False, cfg["live_submit"]
+    assert cfg["model"], cfg["model"]  # model choice is user config; just require non-empty
+    assert "gemini" in cfg["model"] or "opencode" in cfg["model"], cfg["model"]
+    assert cfg.get("fallback_models"), "fallback_models missing in config.json"
+    print("resolve_mode_ok")
+
+
+def test_login_helper_config_path():
+    from starshot import login_helper
+    assert (login_helper.HERE / "config.json").is_file()
+    print("login_helper_path_ok")
+
+
+def test_evaluate_with_candidates_single_launch_and_isolation():
+    import os
+    import time
+    from starshot import automate as A
+    orig_env = os.environ.pop("STARSHOT_FAKE_DECISION", None)
+    orig_free = A._opencode_free_models
+    A._opencode_free_models = lambda: []
+    try:
+        cfg = {"model": "m-primary", "fallback_models": ["m-second"]}
+        cands = A._model_candidates(cfg)
+        assert cands == ["m-primary", "m-second"], cands
+
+        # 1) Single launch: cand[0] must only be called ONCE
+        calls = []
+        def ok_eval(task, mid, timeout=30, cancel_event=None):
+            calls.append(mid)
+            return {"ack": "Yes", "helpfulness": "Yes - Very Helpful", "egregious": "No",
+                    "egregious_severity": "", "egregious_reason": "", "answers": {},
+                    "text_answers": {}, "justification": "", "confidence": 0.9, "rationale": "ok"}
+        dec, fb_reason, _ = A.evaluate_with_candidates(
+            {"messages": [{"text": "hi"}]}, cfg, live=True, no_chat=False,
+            model_cut=10, site_cap=125, cap=130, eval_fn=ok_eval,
+        )
+        assert calls == ["m-primary"], f"expected single call, got {calls}"
+        assert dec and dec["helpfulness"] == "Yes - Very Helpful" and fb_reason is None
+
+        # 2) no_chat=True must call eval_fn ZERO times
+        calls.clear()
+        dec2, fb2, _ = A.evaluate_with_candidates(
+            {"messages": []}, cfg, live=True, no_chat=True,
+            model_cut=10, site_cap=125, cap=130, eval_fn=ok_eval,
+        )
+        assert calls == [] and dec2 is None and "never became visible" in fb2
+
+        # 3) Switch on no-justification Neutral in live mode + late-thread isolation
+        seen = []
+        def switch_eval(task, mid, timeout=30, cancel_event=None):
+            seen.append(mid)
+            if mid == "m-primary":
+                return {"ack": "Yes", "helpfulness": "Neutral", "egregious": "No",
+                        "justification": "", "rationale": "", "confidence": 0.7}
+            return {"ack": "Yes", "helpfulness": "Yes - Somewhat Helpful", "egregious": "No",
+                    "justification": "", "rationale": "valid", "confidence": 0.85}
+        dec3, _, _ = A.evaluate_with_candidates(
+            {"messages": [{"text": "hi"}]}, cfg, live=True, no_chat=False,
+            model_cut=15, site_cap=125, cap=130, eval_fn=switch_eval,
+        )
+        assert seen == ["m-primary", "m-second"], seen
+        assert dec3["helpfulness"] == "Yes - Somewhat Helpful"
+    finally:
+        A._opencode_free_models = orig_free
+        if orig_env is not None:
+            os.environ["STARSHOT_FAKE_DECISION"] = orig_env
+    print("evaluate_candidates_ok")
+
+
+def test_fallback_safe_and_automated():
+    import json
+    import tempfile
+    from pathlib import Path
+    from starshot import fallback as FB
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "decisions.jsonl"
+        rows = [
+            {"status": "next", "decision": {"ack": "Yes", "helpfulness": "Neutral", "egregious": "No"}},
+            {"status": "next", "decision": {"ack": "Yes", "helpfulness": "Neutral", "egregious": "No"}},
+            {"status": "next", "decision": {"ack": "Yes", "helpfulness": "Yes - Somewhat Helpful", "egregious": "No"}},
+        ]
+        p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        hist = FB.build_history(str(p))
+        dec = FB.fallback_decision({"questions": {"groups": []}}, hist, "timeout")
+        assert dec["helpfulness"] == "Yes - Somewhat Helpful", dec
+        assert dec["justification"] == "", dec
+        assert "fallback mode" not in dec["justification"].lower()
+        assert "automated review" not in dec["justification"].lower()
+    print("fallback_safe_ok")
+
+
+def test_oc_client_assistant_text_and_subprocess_cancel():
+    import sys
+    import threading
+    import time
+    from starshot import oc_client as OC
+    payload = {
+        "data": [
+            {"type": "idle"},
+            {"type": "user", "parts": [{"type": "text", "text": '{"ack":"No"}'}]},
+            {"type": "assistant", "parts": [{"type": "reasoning", "text": "think"}, {"type": "text", "text": '{"ack":"Yes"}'}]},
+        ]
+    }
+    assert OC._assistant_text(payload) == '{"ack":"Yes"}', OC._assistant_text(payload)
+
+    # Timeout kills child quickly
+    t0 = time.time()
+    try:
+        OC._run_subprocess([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.4)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError:
+        assert time.time() - t0 < 2.5
+
+    # Cancel event aborts promptly
+    ev = threading.Event()
+    threading.Timer(0.25, ev.set).start()
+    t1 = time.time()
+    try:
+        OC._run_subprocess([sys.executable, "-c", "import time; time.sleep(10)"], timeout=10, cancel_event=ev)
+        raise AssertionError("expected TimeoutError on cancel")
+    except TimeoutError:
+        assert time.time() - t1 < 2.5
+
+    # evaluate_task skips repair retry when deadline already exhausted
+    orig_ask = E._ask
+    orig_fake = __import__("os").environ.pop("STARSHOT_FAKE_DECISION", None)
+    calls = []
+    def slow_bad_ask(prompt, model, timeout, deadline=None, cancel_event=None):
+        calls.append(1)
+        time.sleep(1.1)
+        return "not json at all"
+    E._ask = slow_bad_ask
+    try:
+        try:
+            E.evaluate_task({"product": "iPhone", "symptom": "x", "symptom_category": "y", "messages": []}, "m", timeout=1)
+            raise AssertionError("expected ValueError")
+        except ValueError:
+            assert len(calls) == 1, f"expected 1 call without repair retry, got {len(calls)}"
+    finally:
+        E._ask = orig_ask
+        if orig_fake is not None:
+            __import__("os").environ["STARSHOT_FAKE_DECISION"] = orig_fake
+    print("oc_client_and_deadline_ok")
+
+
+def test_juno_prompt_and_egregious_normalization():
+    task = {"product": "iPhone 16", "symptom": "Battery", "symptom_category": "Power",
+            "messages": [{"role": "ai", "text": "안녕"}], "questions": {"groups": [], "texts": []}}
+    p = E.build_prompt(task)
+    assert "hard floor" in p.lower() and "aspirational" in p.lower()
+    assert "egregious_severity" in p and "egregious_reason" in p
+    d = E.normalize_decision({
+        "ack": "Yes", "helpfulness": "Yes - Very Helpful", "egregious": "Yes",
+        "egregious_severity": "High", "egregious_reason": "asked for card number",
+    })
+    assert d["helpfulness"] == "No - Somewhat Unhelpful"
+    assert d["egregious_severity"] == "High"
+    assert d["egregious_reason"] == "asked for card number"
+    d_no = E.normalize_decision({"ack": "Yes", "helpfulness": "Yes - Very Helpful", "egregious": "No",
+                                 "egregious_severity": "High", "egregious_reason": "ignored"})
+    assert d_no["egregious_severity"] == "" and d_no["egregious_reason"] == ""
+    print("juno_prompt_ok")
+
+
 if __name__ == "__main__":
     test_parse_opencode_envelope()
     test_parse_prose_with_embedded_json()
@@ -250,4 +450,10 @@ if __name__ == "__main__":
     test_sync_task_clock()
     test_answers_cannot_override_helpfulness()
     test_humanize_style()
+    test_resolve_mode_precedence()
+    test_login_helper_config_path()
+    test_evaluate_with_candidates_single_launch_and_isolation()
+    test_fallback_safe_and_automated()
+    test_oc_client_assistant_text_and_subprocess_cancel()
+    test_juno_prompt_and_egregious_normalization()
     print("ALL TESTS PASSED")

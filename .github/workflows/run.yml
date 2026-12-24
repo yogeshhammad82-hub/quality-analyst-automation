@@ -1,0 +1,88 @@
+name: starshot run
+
+# Continuous-ish: schedule fires every 6h; each run caps at 350 min
+# (under the 6h job limit). Session is restored from secrets; the page's
+# own keycloak refresh (10s interval) + task polling keep it alive while
+# the job runs. If a run fails (e.g. session expired), an issue is filed
+# so the owner can re-export the session and update the secret.
+#
+# Before a run, on the machine where you're logged in:
+#   python -m starshot.session --out session.json
+# then update the STARSHOT_SESSION secret with that file's contents.
+# Secrets needed: STARSHOT_CONFIG (your config.json as JSON),
+# STARSHOT_SESSION (session.json), NVIDIA_API_KEY (optional).
+on:
+  workflow_dispatch:
+    inputs:
+      max_tasks:
+        description: "Stop after N tasks (blank = run until job timeout)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "23 */6 * * *"
+
+concurrency:
+  group: starshot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Write config and session
+        env:
+          STARSHOT_CONFIG: ${{ secrets.STARSHOT_CONFIG }}
+          STARSHOT_SESSION: ${{ secrets.STARSHOT_SESSION }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          if not os.environ.get("STARSHOT_SESSION"):
+              raise SystemExit("STARSHOT_SESSION secret is empty -- export session.json locally and update the secret")
+          cfg = json.loads(os.environ["STARSHOT_CONFIG"])
+          cfg.update({
+              "use_cdp": False,
+              "headless": True,
+              "browser_profile_dir": "profile",
+              "session_file": "session.json",
+              "max_tasks": 100000,
+              "queue_empty_wait_minutes": 600,
+              "queue_retry_seconds": [3, 6],
+              "reported_task_seconds": 120,
+          })
+          pathlib.Path("config.json").write_text(json.dumps(cfg, indent=2))
+          pathlib.Path("session.json").write_text(os.environ["STARSHOT_SESSION"])
+          print("config+session written; session bytes:", len(os.environ["STARSHOT_SESSION"]))
+          PY
+      - name: Run
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: python -m starshot.automate --live --pace turbo120 --reported-task-seconds 120 ${{ inputs.max_tasks && format('--max-tasks {0}', inputs.max_tasks) || '' }}
+      - name: Notify on failure (session may have died)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --title "starshot run failed -- re-login may be needed" \
+            --body "Run ${{ github.run_id }} failed. If the session expired: log in locally, run 'python -m starshot.session --out session.json', then update the STARSHOT_SESSION secret (gh secret set STARSHOT_SESSION < session.json). Download the 'logs' artifact from the run for details." \
+            --label automation
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: logs/
+          if-no-files-found: ignore

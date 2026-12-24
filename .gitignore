@@ -7,3 +7,17 @@ browser_profile/
 *.pyo
 tests/tmp_profile/
 .env
+session.json
+config.json
+config.legacy-test.tmp.json
+tests/trophy_vendor_directory/
+tests/current_token.txt
+tests/captured_confirm.jsonl
+tests/captured_confirm2.jsonl
+tests/traffic_dump.jsonl
+.opencode/
+tests/bundles/
+tests/te_bundles/
+tests/te_bundles2/
+tests/supervisor_js/
+tests/rlhf_chunks/

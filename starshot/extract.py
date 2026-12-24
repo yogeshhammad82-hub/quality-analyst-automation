@@ -381,7 +381,7 @@ def extract_messages(page):
         msgs = fr.evaluate(_ROLE_JS)
         msgs = [m for m in msgs if m.get("text")]
         if msgs:
-            return msgs[:20]
+            return msgs[:60]
     except Exception:
         pass
     # text fallback: split body text between Interaction: and the first question
@@ -392,7 +392,7 @@ def extract_messages(page):
             chunk = m.group(1).strip()
             parts = [p.strip() for p in re.split(r"(?:AI Assistant|Customer)\s*", chunk) if p.strip()]
             return [{"role": "ai" if i % 2 == 0 else "customer", "text": p[:4000]}
-                    for i, p in enumerate(parts[:20])]
+                    for i, p in enumerate(parts[:60])]
     except Exception:
         pass
     return []
